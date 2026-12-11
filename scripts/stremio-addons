@@ -1,0 +1,607 @@
+#!/usr/bin/env python3
+"""Lista los addons instalados en una cuenta de Stremio sin guardar credenciales."""
+
+import argparse
+import getpass
+import json
+import os
+import re
+import secrets
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+API_BASE = "https://api.strem.io/api"
+AIOSTREAMS_BASE = "https://aiostreamsfortheweebs.midnightignite.me"
+BACKUP_SERVER_ADDONS = [
+    ("Torrentio ES", "https://torrentio.strem.fun/language=spanish/manifest.json"),
+    ("Peerflix ES", "https://addon.peerflix.mov/language=es%7Csort=language-desc,quality-desc,seed-desc/manifest.json"),
+    ("TorrentsDB ES", "https://torrentsdb.com/eyJsYW5ndWFnZSI6WyJzcGFuaXNoIl0sImRlYnJpZG9wdGlvbnMiOlsibm9kb3dubG9hZGxpbmtzIiwibm9jYXRhbG9nIl19/manifest.json"),
+    ("Auto-Scraper", "https://vm-oracle.duckdns.org/manifest.json"),
+    ("NoTorrent", "https://addon.notorrent2.workers.dev/manifest.json"),
+    ("MediaFusion", "https://mediafusion.elfhosted.com/manifest.json"),
+    ("AniScraper", "https://c5541ffce7d3-aniscraper.baby-beamup.club/manifest.json"),
+]
+
+
+def api_post(endpoint: str, payload: dict) -> dict:
+    """Envía una petición POST JSON a la API oficial de Stremio."""
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{API_BASE}/{endpoint}",
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Error HTTP {exc.code}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Error de red: {exc.reason}") from exc
+
+    if body.get("error"):
+        err = body["error"]
+        msg = err.get("message", err) if isinstance(err, dict) else err
+        raise RuntimeError(f"Error de Stremio API: {msg}")
+    return body.get("result", {})
+
+
+def format_resources(resources: list) -> str:
+    """Resume los tipos de recursos soportados por un addon."""
+    names = []
+    for item in resources or []:
+        if isinstance(item, str):
+            names.append(item)
+        elif isinstance(item, dict) and "name" in item:
+            names.append(item["name"])
+    return ", ".join(names) if names else "-"
+
+
+def addon_priority_key(addon: dict) -> tuple:
+    """Ordena addons poniendo metadatos/subtítulos primero, luego streams en español y respaldo."""
+    manifest = addon.get("manifest", {})
+    addon_id = manifest.get("id", "")
+    url = addon.get("transportUrl", "")
+
+    # 1. Catálogos base, metadatos y subtítulos
+    if addon_id == "com.linvo.cinemeta":
+        return (0, 0)
+    if addon_id == "com.linvo.stremiochannels":
+        return (0, 1)
+    if addon_id == "org.stremio.opensubtitlesv3":
+        return (0, 2)
+    if addon_id == "org.stremio.opensubtitles":
+        return (0, 3)
+    if addon_id == "org.stremio.local":
+        return (0, 4)
+    if addon_id == "community.anime.kitsu":
+        return (0, 5)
+    if addon_id == "pw.ers.netflix-catalog":
+        return (0, 6)
+
+    # 2. AIOStreams unificado arriba del todo (si está instalado)
+    if "aiostreams" in addon_id or "aiostreams" in url:
+        return (1, 0)
+
+    # 3. Streams en español primero
+    if addon_id == "com.stremio.torrentio.addon" and "language=spanish" in url:
+        return (1, 1)
+    if addon_id == "com.keopps.peerflix":
+        return (1, 2)
+    if addon_id == "com.torrentsdb.addon":
+        return (1, 3)
+    if addon_id == "org.andres.cinevuscraper":
+        return (1, 4)
+    if addon_id == "com.notorrent.addon":
+        return (1, 5)
+    if addon_id == "com.rtve.stremio.addon":
+        return (1, 6)
+
+    # 3. Respaldo general / anime / otros
+    if addon_id == "comet.elfhosted.com" or "comet.elfhosted.com" in url:
+        return (2, 0)
+    if addon_id == "stremio.addons.mediafusion|elfhosted":
+        return (2, 1)
+    if addon_id == "com.stremio.torrentio.addon":
+        return (2, 2)
+    if addon_id == "community.aniscraper.anime.addon":
+        return (2, 3)
+    if addon_id == "org.radios":
+        return (2, 4)
+
+    # 4. WatchHub al final de todo
+    if addon_id == "org.stremio.watchhub":
+        return (4, 0)
+
+    return (3, 0)
+
+
+def fetch_manifest(url: str) -> dict | None:
+    """Descarga el manifest.json de un addon remoto para poder instalarlo."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            manifest = json.loads(resp.read().decode("utf-8"))
+        return {"transportUrl": url, "manifest": manifest}
+    except Exception:
+        return None
+
+
+def build_reordered_addons(addons: list, remove_watchhub: bool, add_comet: bool = False) -> list:
+    """Limpia addons muertos, añade Comet si falta y ordena priorizando español."""
+    drop_ids = {
+        "org.stremio.pubdomainmovies",
+        "com.almosteffective.aftercredits",
+        "app.torbox.stremio",
+        "community.nyaa.anime.addon",
+        "org.community.cast-search",
+        "comet.elfhosted.com",
+    }
+    if remove_watchhub:
+        drop_ids.add("org.stremio.watchhub")
+    filtered = [a for a in addons if a.get("manifest", {}).get("id") not in drop_ids]
+
+    if add_comet and not any(
+        a.get("manifest", {}).get("id") == "comet.elfhosted.com"
+        or "comet.elfhosted.com" in a.get("transportUrl", "")
+        for a in filtered
+    ):
+        comet_addon = fetch_manifest("https://comet.elfhosted.com/manifest.json")
+        if comet_addon:
+            filtered.append(comet_addon)
+
+    return sorted(filtered, key=addon_priority_key)
+
+
+def create_aiostreams_spanish_config() -> dict:
+    """Crea una configuración AIOStreams (P2P gratis, Español > Calidad > Seeds)."""
+    password = "StremioES-" + secrets.token_hex(4)
+    config = {
+        "services": [],
+        "presets": [
+            {
+                "type": "torrentio",
+                "instanceId": "torrentio1",
+                "enabled": True,
+                "options": {
+                    "name": "Torrentio",
+                    "timeout": 15000,
+                    "resources": ["stream"],
+                    "useMultipleInstances": False,
+                },
+            },
+            {
+                "type": "comet",
+                "instanceId": "comet1",
+                "enabled": True,
+                "options": {
+                    "name": "Comet",
+                    "timeout": 15000,
+                    "resources": ["stream"],
+                    "includeP2P": True,
+                    "removeTrash": True,
+                },
+            },
+            {
+                "type": "mediafusion",
+                "instanceId": "mediafusion1",
+                "enabled": True,
+                "options": {
+                    "name": "MediaFusion",
+                    "timeout": 15000,
+                    "resources": ["stream"],
+                    "includeP2P": True,
+                    "useCachedResultsOnly": False,
+                },
+            },
+            {
+                "type": "peerflix",
+                "instanceId": "peerflix1",
+                "enabled": True,
+                "options": {
+                    "name": "Peerflix",
+                    "timeout": 15000,
+                    "resources": ["stream"],
+                    "useMultipleInstances": False,
+                    "showTorrentLinks": False,
+                },
+            },
+            {
+                "type": "torrents-db",
+                "instanceId": "torrentsdb1",
+                "enabled": True,
+                "options": {
+                    "name": "TorrentsDB",
+                    "timeout": 15000,
+                    "resources": ["stream"],
+                    "includeP2P": True,
+                    "useMultipleInstances": False,
+                },
+            },
+            {
+                "type": "stremthruTorz",
+                "instanceId": "stremthru1",
+                "enabled": True,
+                "options": {
+                    "name": "StremThru Torz",
+                    "timeout": 15000,
+                    "resources": ["stream"],
+                    "includeP2P": True,
+                },
+            },
+            {
+                "type": "custom",
+                "instanceId": "notorrent1",
+                "enabled": True,
+                "options": {
+                    "name": "NoTorrent",
+                    "timeout": 15000,
+                    "manifestUrl": "https://addon.notorrent2.workers.dev/manifest.json",
+                    "resources": ["stream"],
+                },
+            },
+            {
+                "type": "custom",
+                "instanceId": "autoscraper1",
+                "enabled": True,
+                "options": {
+                    "name": "Auto-Scraper",
+                    "timeout": 15000,
+                    "manifestUrl": "https://vm-oracle.duckdns.org/manifest.json",
+                    "resources": ["stream"],
+                },
+            },
+        ],
+        "preferredLanguages": [
+            "Spanish",
+            "Latino",
+            "Dual Audio",
+            "Multi",
+            "English",
+            "Japanese",
+        ],
+        "preferredResolutions": [
+            "2160p",
+            "1440p",
+            "1080p",
+            "720p",
+            "576p",
+            "480p",
+            "360p",
+            "240p",
+            "144p",
+            "Unknown",
+        ],
+        "sortCriteria": {
+            "global": [
+                {"key": "language", "direction": "desc"},
+                {"key": "resolution", "direction": "desc"},
+                {"key": "seeders", "direction": "desc"},
+                {"key": "quality", "direction": "desc"},
+                {"key": "size", "direction": "desc"},
+            ]
+        },
+        "formatter": {"id": "gdrive"},
+        "deduplicator": {"enabled": True},
+    }
+
+    payload = json.dumps({"config": config, "password": password}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{AIOSTREAMS_BASE}/api/v1/user",
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Error AIOStreams HTTP {exc.code}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Error de red con AIOStreams: {exc.reason}") from exc
+
+    if not body.get("success"):
+        raise RuntimeError(f"Error AIOStreams: {body.get('error')}")
+
+    data = body["data"]
+    uuid = data["uuid"]
+    enc_pw = data["encryptedPassword"]
+    return {
+        "uuid": uuid,
+        "password": password,
+        "manifestUrl": f"{AIOSTREAMS_BASE}/stremio/{uuid}/{enc_pw}/manifest.json",
+        "configureUrl": f"{AIOSTREAMS_BASE}/stremio/{uuid}/{enc_pw}/configure",
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Lista los addons instalados en tu cuenta de Stremio (en orden)."
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Muestra la salida completa en formato JSON.",
+    )
+    parser.add_argument(
+        "--reorder-es",
+        action="store_true",
+        help="Reordena tus addons poniendo los de español primero y quita Public Domain Movies.",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Comprueba qué addons instalados responden (200 OK) y cuáles están caídos.",
+    )
+    parser.add_argument(
+        "--setup-aiostreams",
+        action="store_true",
+        help="Crea AIOStreams (Español > Calidad > Seeds con fuentes gratis) y lo instala 1º en Stremio.",
+    )
+    parser.add_argument(
+        "--setup-full",
+        action="store_true",
+        help="Configura cualquier cuenta desde cero: instala AIOStreams 1º + todos los servidores de respaldo (sin RTVE/TV).",
+    )
+    args = parser.parse_args()
+
+    try:
+        email = input("Email de Stremio: ").strip()
+    except EOFError:
+        print(
+            "\n[!] No hay terminal interactiva (no uses '!' desde el chat).\n"
+            "    Abre otra pestaña/sesión de Termux y ejecuta: stremio-addons --reorder-es",
+            file=sys.stderr,
+        )
+        return 1
+    if not email:
+        print("Error: el email no puede estar vacío.", file=sys.stderr)
+        return 1
+    password = getpass.getpass("Contraseña de Stremio (oculta): ")
+    if not password:
+        print("Error: la contraseña no puede estar vacía.", file=sys.stderr)
+        return 1
+
+    try:
+        login_res = api_post("login", {"type": "Auth", "email": email, "password": password})
+        auth_key = login_res.get("authKey")
+        if not auth_key:
+            print("Error: no se recibió authKey al iniciar sesión.", file=sys.stderr)
+            return 1
+
+        col_res = api_post(
+            "addonCollectionGet",
+            {"type": "AddonCollectionGet", "authKey": auth_key, "update": True},
+        )
+    except RuntimeError as exc:
+        print(f"[!] {exc}", file=sys.stderr)
+        return 1
+
+    addons = col_res.get("addons", [])
+    if args.json:
+        print(json.dumps(addons, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.check:
+        print(f"\nComprobando estado de {len(addons)} addons...\n")
+        for idx, addon in enumerate(addons, start=1):
+            name = addon.get("manifest", {}).get("name", "Sin nombre")
+            url = addon.get("transportUrl", "")
+            if not url.startswith("http") or "127.0.0.1" in url:
+                print(f"{idx:2d}. [LOCAL] {name}")
+                continue
+            t0 = time.time()
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=8) as r:
+                    ms = int((time.time() - t0) * 1000)
+                    print(f"{idx:2d}. [OK {r.status}] {ms:4d}ms | {name}")
+            except Exception as exc:
+                ms = int((time.time() - t0) * 1000)
+                print(f"{idx:2d}. [CAÍDO]  {ms:4d}ms | {name} -> {exc}")
+        return 0
+
+    if args.setup_full:
+        print("\n[*] Configurando cuenta completa (AIOStreams 1º + servidores de respaldo, sin RTVE/TV)...")
+        try:
+            aio = create_aiostreams_spanish_config()
+        except RuntimeError as exc:
+            print(f"[!] {exc}", file=sys.stderr)
+            return 1
+
+        aio_addon = fetch_manifest(aio["manifestUrl"])
+        if not aio_addon:
+            print("[!] No se pudo descargar el manifest.json de AIOStreams.", file=sys.stderr)
+            return 1
+
+        safe_email = re.sub(r"[^a-zA-Z0-9._-]+", "_", email)
+        save_path = os.path.expanduser(f"~/.config/stremio-aiostreams-{safe_email}.json")
+        with open(save_path, "w", encoding="utf-8") as fh:
+            json.dump(aio, fh, indent=2, ensure_ascii=False)
+        os.chmod(save_path, 0o600)
+
+        print(f"[OK] AIOStreams creado y guardado en {save_path}")
+        print(f"     UUID       : {aio['uuid']}")
+        print(f"     Contraseña : {aio['password']}")
+        print(f"     Editar web : {aio['configureUrl']}\n")
+
+        base_addons = [a for a in addons if "aiostreams" not in a.get("transportUrl", "")]
+        existing_urls = {a.get("transportUrl", "") for a in base_addons}
+        existing_ids = {a.get("manifest", {}).get("id", "") for a in base_addons}
+
+        print("[*] Comprobando/añadiendo servidores de respaldo:")
+        for label, url in BACKUP_SERVER_ADDONS:
+            if url in existing_urls:
+                print(f"    [YA ESTÁ] {label}")
+                continue
+            fetched = fetch_manifest(url)
+            if not fetched:
+                print(f"    [!] No se pudo descargar: {label} ({url})")
+                continue
+            mid = fetched.get("manifest", {}).get("id", "")
+            if mid and mid in existing_ids:
+                print(f"    [YA ESTÁ] {label} ({mid})")
+                continue
+            base_addons.append(fetched)
+            existing_urls.add(url)
+            if mid:
+                existing_ids.add(mid)
+            print(f"    [OK] Añadido: {label}")
+
+        base_addons.append(aio_addon)
+        new_addons = build_reordered_addons(base_addons, remove_watchhub=False, add_comet=False)
+
+        print(f"\nNuevo orden en Stremio ({len(new_addons)} addons):\n")
+        for idx, addon in enumerate(new_addons, start=1):
+            m = addon.get("manifest", {})
+            print(f"{idx:2d}. {m.get('name', 'Sin nombre')} ({m.get('id', '?')})")
+
+        confirm = input("\n¿Aplicar esta configuración completa en la cuenta de Stremio? [s/N]: ").strip().lower()
+        if confirm not in ("s", "si", "sí", "y", "yes"):
+            print("Cancelado. No se ha modificado nada en Stremio.")
+            return 0
+
+        tmp_dir = os.environ.get("TMPDIR") or tempfile.gettempdir()
+        backup_path = os.path.join(tmp_dir, "stremio-addons-backup.json")
+        with open(backup_path, "w", encoding="utf-8") as fh:
+            json.dump(addons, fh, indent=2, ensure_ascii=False)
+
+        try:
+            api_post(
+                "addonCollectionSet",
+                {"type": "AddonCollectionSet", "authKey": auth_key, "addons": new_addons},
+            )
+        except RuntimeError as exc:
+            print(f"[!] {exc}", file=sys.stderr)
+            return 1
+
+        print(f"\n[OK] Cuenta configurada por completo. Backup en: {backup_path}")
+        print("Cierra y vuelve a abrir Stremio en ese dispositivo para ver los cambios.")
+        return 0
+
+    if args.setup_aiostreams:
+        print("\n[*] Creando configuración AIOStreams (Español > 4K→720p > Seeds, fuentes gratis)...")
+        try:
+            aio = create_aiostreams_spanish_config()
+        except RuntimeError as exc:
+            print(f"[!] {exc}", file=sys.stderr)
+            return 1
+
+        aio_addon = fetch_manifest(aio["manifestUrl"])
+        if not aio_addon:
+            print("[!] No se pudo descargar el manifest.json de AIOStreams.", file=sys.stderr)
+            return 1
+
+        save_path = os.path.expanduser("~/.config/stremio-aiostreams.json")
+        with open(save_path, "w", encoding="utf-8") as fh:
+            json.dump(aio, fh, indent=2, ensure_ascii=False)
+        os.chmod(save_path, 0o600)
+
+        print(f"[OK] AIOStreams creado y guardado en {save_path}")
+        print(f"     UUID       : {aio['uuid']}")
+        print(f"     Contraseña : {aio['password']}")
+        print(f"     Editar web : {aio['configureUrl']}\n")
+
+        keep_old = input("¿Mantener los addons de stream sueltos debajo como respaldo? [S/n]: ").strip().lower()
+        base_addons = [a for a in addons if "aiostreams" not in a.get("transportUrl", "")]
+        if keep_old in ("n", "no"):
+            wrapped_ids = {
+                "com.stremio.torrentio.addon",
+                "comet.elfhosted.com",
+                "stremio.addons.mediafusion|elfhosted",
+                "com.keopps.peerflix",
+                "com.torrentsdb.addon",
+                "com.notorrent.addon",
+                "org.andres.cinevuscraper",
+            }
+            base_addons = [a for a in base_addons if a.get("manifest", {}).get("id") not in wrapped_ids]
+
+        base_addons.append(aio_addon)
+        new_addons = build_reordered_addons(base_addons, remove_watchhub=False, add_comet=False)
+
+        print(f"\nNuevo orden en Stremio ({len(new_addons)} addons):\n")
+        for idx, addon in enumerate(new_addons, start=1):
+            m = addon.get("manifest", {})
+            print(f"{idx:2d}. {m.get('name', 'Sin nombre')} ({m.get('id', '?')})")
+
+        confirm = input("\n¿Instalar AIOStreams y aplicar este orden en Stremio? [s/N]: ").strip().lower()
+        if confirm not in ("s", "si", "sí", "y", "yes"):
+            print("Cancelado. La configuración de AIOStreams sigue guardada en ~/.config/stremio-aiostreams.json")
+            return 0
+
+        tmp_dir = os.environ.get("TMPDIR") or tempfile.gettempdir()
+        backup_path = os.path.join(tmp_dir, "stremio-addons-backup.json")
+        with open(backup_path, "w", encoding="utf-8") as fh:
+            json.dump(addons, fh, indent=2, ensure_ascii=False)
+
+        try:
+            api_post(
+                "addonCollectionSet",
+                {"type": "AddonCollectionSet", "authKey": auth_key, "addons": new_addons},
+            )
+        except RuntimeError as exc:
+            print(f"[!] {exc}", file=sys.stderr)
+            return 1
+
+        print(f"\n[OK] AIOStreams instalado 1º en Stremio. Backup en: {backup_path}")
+        print("Cierra y vuelve a abrir Stremio en la tablet para probarlo.")
+        return 0
+
+    if args.reorder_es:
+        ans_wh = input("¿Quieres quitar también WatchHub (enlaces de pago) o dejarlo al final? [q=quitar / F=dejar al final]: ").strip().lower()
+        remove_wh = ans_wh == "q"
+        new_addons = build_reordered_addons(addons, remove_watchhub=remove_wh)
+
+        print(f"\nNuevo orden propuesto ({len(new_addons)} addons):\n")
+        for idx, addon in enumerate(new_addons, start=1):
+            m = addon.get("manifest", {})
+            tag = " [ES]" if "language=spanish" in addon.get("transportUrl", "") or "language=es" in addon.get("transportUrl", "") or "torrentsdb" in m.get("id", "") else ""
+            print(f"{idx:2d}. {m.get('name', 'Sin nombre')}{tag} ({m.get('id', '?')})")
+
+        confirm = input("\n¿Aplicar este orden en tu cuenta de Stremio? [s/N]: ").strip().lower()
+        if confirm not in ("s", "si", "sí", "y", "yes"):
+            print("Cancelado. No se ha modificado nada.")
+            return 0
+
+        tmp_dir = os.environ.get("TMPDIR") or tempfile.gettempdir()
+        backup_path = os.path.join(tmp_dir, "stremio-addons-backup.json")
+        with open(backup_path, "w", encoding="utf-8") as fh:
+            json.dump(addons, fh, indent=2, ensure_ascii=False)
+
+        try:
+            api_post(
+                "addonCollectionSet",
+                {"type": "AddonCollectionSet", "authKey": auth_key, "addons": new_addons},
+            )
+        except RuntimeError as exc:
+            print(f"[!] {exc}", file=sys.stderr)
+            return 1
+
+        print(f"\n[OK] Orden actualizado en Stremio. Backup guardado en: {backup_path}")
+        print("Cierra y vuelve a abrir Stremio en la tablet para ver el nuevo orden.")
+        return 0
+
+    print(f"\nAddons instalados ({len(addons)}) en orden de prioridad:\n")
+    for idx, addon in enumerate(addons, start=1):
+        manifest = addon.get("manifest", {})
+        name = manifest.get("name", "Sin nombre")
+        version = manifest.get("version", "?")
+        addon_id = manifest.get("id", "?")
+        resources = format_resources(manifest.get("resources", []))
+        types = ", ".join(manifest.get("types", [])) or "-"
+        url = addon.get("transportUrl", "")
+        print(f"{idx:2d}. {name} (v{version})")
+        print(f"    ID       : {addon_id}")
+        print(f"    Recursos : {resources} | Tipos: {types}")
+        print(f"    URL      : {url}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
