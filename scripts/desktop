@@ -11,10 +11,11 @@ CONF_FILE="$HOME/.config/scripts/desktop.conf"
 DISTRO_TARGET="debian"
 PAD6_KEYBOARD_FIX="false"
 FPS_TARGET="60"
-RES_TARGET="100%"
+RES_TARGET="67%"
 ZOOM_TARGET="100"
-PERF_MODE="normal"
+PERF_MODE="fast"
 ORIENTATION_TARGET="landscape"
+GPU_MODE="soft"
 
 if [ -f "$CONF_FILE" ]; then
   # shellcheck disable=SC1090
@@ -42,6 +43,7 @@ RES_TARGET="$RES_TARGET"
 ZOOM_TARGET="$ZOOM_TARGET"
 PERF_MODE="$PERF_MODE"
 ORIENTATION_TARGET="$ORIENTATION_TARGET"
+GPU_MODE="$GPU_MODE"
 EOF
 }
 
@@ -96,6 +98,7 @@ Opciones de Pantalla y Rendimiento (combinables con --start/--reboot o en vivo):
   --normal                    Modo estándar (animaciones fluidas activadas, por defecto)
   --mode <fast|normal>        Alias para cambiar entre modo rápido y normal
   --animations <on|off>       Alias para activar (on) o desactivar (off) las animaciones
+  --gpu / --soft              Activa VirGL Vulkan experimental (--gpu) o llvmpipe estable (--soft)
 EOF
 }
 
@@ -540,9 +543,11 @@ do_start() {
     pulseaudio --start --exit-idle-time=-1
   fi
 
-  echo "[2/4] Iniciando aceleración GPU Adreno 650 (VirGL Vulkan)..."
+  echo "[2/4] Configurando renderizado gráfico (${GPU_MODE})..."
   pkill -f virgl_test_server_android 2>/dev/null || true
-  virgl_test_server_android --angle-vulkan >/dev/null 2>&1 &
+  if [ "$GPU_MODE" = "gpu" ]; then
+    virgl_test_server_android --angle-vulkan >/dev/null 2>&1 &
+  fi
 
   echo "[3/4] Iniciando servidor gráfico Termux:X11 en :0..."
   pkill -9 -f "^termux-x11 " 2>/dev/null || true
@@ -616,10 +621,16 @@ do_start() {
       export NO_AT_BRIDGE=1
       export GSK_RENDERER=cairo
       export GTK_A11Y=none
-      # Renderizado OpenGL 4.5 (LLVM 19 NEON 128-bit) para Mutter 48 / Mesa 25
-      # Evita el crash SIGSEGV (signal 11) de libgallium/virpipe al mapear ventanas de Chrome/Electron
-      export LIBGL_ALWAYS_SOFTWARE=1
-      export GALLIUM_DRIVER=llvmpipe
+      if [ "${GPU_MODE}" = "gpu" ]; then
+        export GALLIUM_DRIVER=virpipe
+        export MESA_GL_VERSION_OVERRIDE=4.5
+      else
+        # Renderizado OpenGL 4.5 (LLVM 19 NEON 128-bit) para Mutter 48 / Mesa 25
+        # Evita el crash SIGSEGV (signal 11) de libgallium/virpipe al mapear ventanas de Chrome/Electron
+        export LIBGL_ALWAYS_SOFTWARE=1
+        export GALLIUM_DRIVER=llvmpipe
+        export LP_NUM_THREADS=4
+      fi
       export CLUTTER_DEFAULT_FPS=${FPS_TARGET}
       export CLUTTER_VBLANK=none
 
@@ -639,6 +650,7 @@ do_start() {
       gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' 2>/dev/null || true
       gsettings set org.gnome.desktop.interface gtk-theme 'Adwaita-dark' 2>/dev/null || true
       gsettings set org.gnome.desktop.interface enable-animations ${anim_bool} 2>/dev/null || true
+      gsettings set org.gnome.desktop.interface enable-hot-corners false 2>/dev/null || true
       gsettings set org.gnome.desktop.interface text-scaling-factor ${zoom_factor} 2>/dev/null || true
       gsettings set org.gnome.desktop.interface cursor-size ${cursor_sz} 2>/dev/null || true
 
@@ -816,6 +828,16 @@ while [ $# -gt 0 ]; do
       ;;
     --orientation=*|--orient=*)
       ORIENT_SET="${1#*=}"
+      shift
+      ;;
+    --gpu)
+      GPU_MODE="gpu"
+      save_conf
+      shift
+      ;;
+    --soft)
+      GPU_MODE="soft"
+      save_conf
       shift
       ;;
     *)
