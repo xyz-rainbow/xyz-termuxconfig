@@ -170,7 +170,7 @@ def create_aiostreams_spanish_config() -> dict:
                 "enabled": True,
                 "options": {
                     "name": "Torrentio",
-                    "timeout": 15000,
+                    "timeout": 7000,
                     "resources": ["stream"],
                     "useMultipleInstances": False,
                 },
@@ -181,7 +181,7 @@ def create_aiostreams_spanish_config() -> dict:
                 "enabled": True,
                 "options": {
                     "name": "Comet",
-                    "timeout": 15000,
+                    "timeout": 7000,
                     "resources": ["stream"],
                     "includeP2P": True,
                     "removeTrash": True,
@@ -193,7 +193,7 @@ def create_aiostreams_spanish_config() -> dict:
                 "enabled": True,
                 "options": {
                     "name": "MediaFusion",
-                    "timeout": 15000,
+                    "timeout": 7000,
                     "resources": ["stream"],
                     "includeP2P": True,
                     "useCachedResultsOnly": False,
@@ -205,7 +205,7 @@ def create_aiostreams_spanish_config() -> dict:
                 "enabled": True,
                 "options": {
                     "name": "Peerflix",
-                    "timeout": 15000,
+                    "timeout": 7000,
                     "resources": ["stream"],
                     "useMultipleInstances": False,
                     "showTorrentLinks": False,
@@ -217,7 +217,7 @@ def create_aiostreams_spanish_config() -> dict:
                 "enabled": True,
                 "options": {
                     "name": "TorrentsDB",
-                    "timeout": 15000,
+                    "timeout": 7000,
                     "resources": ["stream"],
                     "includeP2P": True,
                     "useMultipleInstances": False,
@@ -229,7 +229,7 @@ def create_aiostreams_spanish_config() -> dict:
                 "enabled": True,
                 "options": {
                     "name": "StremThru Torz",
-                    "timeout": 15000,
+                    "timeout": 7000,
                     "resources": ["stream"],
                     "includeP2P": True,
                 },
@@ -240,7 +240,7 @@ def create_aiostreams_spanish_config() -> dict:
                 "enabled": True,
                 "options": {
                     "name": "NoTorrent",
-                    "timeout": 15000,
+                    "timeout": 7000,
                     "manifestUrl": "https://addon.notorrent2.workers.dev/manifest.json",
                     "resources": ["stream"],
                 },
@@ -251,7 +251,7 @@ def create_aiostreams_spanish_config() -> dict:
                 "enabled": True,
                 "options": {
                     "name": "Auto-Scraper",
-                    "timeout": 15000,
+                    "timeout": 7000,
                     "manifestUrl": "https://vm-oracle.duckdns.org/manifest.json",
                     "resources": ["stream"],
                 },
@@ -347,7 +347,7 @@ def main() -> int:
     parser.add_argument(
         "--setup-full",
         action="store_true",
-        help="Configura cualquier cuenta desde cero: instala AIOStreams 1º + todos los servidores de respaldo (sin RTVE/TV).",
+        help="Configura cualquier cuenta desde cero: instala AIOStreams unificado (timeout 7s) sin duplicados sueltos.",
     )
     args = parser.parse_args()
 
@@ -408,7 +408,7 @@ def main() -> int:
         return 0
 
     if args.setup_full:
-        print("\n[*] Configurando cuenta completa (AIOStreams 1º + servidores de respaldo, sin RTVE/TV)...")
+        print("\n[*] Configurando cuenta completa (AIOStreams unificado, timeout 7s, sin duplicados sueltos)...")
         try:
             aio = create_aiostreams_spanish_config()
         except RuntimeError as exc:
@@ -431,28 +431,27 @@ def main() -> int:
         print(f"     Contraseña : {aio['password']}")
         print(f"     Editar web : {aio['configureUrl']}\n")
 
-        base_addons = [a for a in addons if "aiostreams" not in a.get("transportUrl", "")]
-        existing_urls = {a.get("transportUrl", "") for a in base_addons}
-        existing_ids = {a.get("manifest", {}).get("id", "") for a in base_addons}
+        wrapped_ids = {
+            "com.stremio.torrentio.addon",
+            "comet.elfhosted.com",
+            "stremio.addons.mediafusion|elfhosted",
+            "com.keopps.peerflix",
+            "com.torrentsdb.addon",
+            "com.notorrent.addon",
+            "org.andres.cinevuscraper",
+        }
+        base_addons = [
+            a
+            for a in addons
+            if "aiostreams" not in a.get("transportUrl", "")
+            and a.get("manifest", {}).get("id") not in wrapped_ids
+        ]
 
-        print("[*] Comprobando/añadiendo servidores de respaldo:")
-        for label, url in BACKUP_SERVER_ADDONS:
-            if url in existing_urls:
-                print(f"    [YA ESTÁ] {label}")
-                continue
-            fetched = fetch_manifest(url)
-            if not fetched:
-                print(f"    [!] No se pudo descargar: {label} ({url})")
-                continue
-            mid = fetched.get("manifest", {}).get("id", "")
-            if mid and mid in existing_ids:
-                print(f"    [YA ESTÁ] {label} ({mid})")
-                continue
-            base_addons.append(fetched)
-            existing_urls.add(url)
-            if mid:
-                existing_ids.add(mid)
-            print(f"    [OK] Añadido: {label}")
+        ani_url = "https://c5541ffce7d3-aniscraper.baby-beamup.club/manifest.json"
+        if not any(a.get("manifest", {}).get("id") == "community.aniscraper.anime.addon" for a in base_addons):
+            ani = fetch_manifest(ani_url)
+            if ani:
+                base_addons.append(ani)
 
         base_addons.append(aio_addon)
         new_addons = build_reordered_addons(base_addons, remove_watchhub=False, add_comet=False)
@@ -508,9 +507,9 @@ def main() -> int:
         print(f"     Contraseña : {aio['password']}")
         print(f"     Editar web : {aio['configureUrl']}\n")
 
-        keep_old = input("¿Mantener los addons de stream sueltos debajo como respaldo? [S/n]: ").strip().lower()
+        keep_old = input("¿Mantener los addons de stream sueltos fuera de AIOStreams? (si dices 's', TorrentsDB se colará delante en 'Todo') [s/N]: ").strip().lower()
         base_addons = [a for a in addons if "aiostreams" not in a.get("transportUrl", "")]
-        if keep_old in ("n", "no"):
+        if keep_old not in ("s", "si", "sí", "y", "yes"):
             wrapped_ids = {
                 "com.stremio.torrentio.addon",
                 "comet.elfhosted.com",
